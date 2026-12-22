@@ -315,10 +315,15 @@ func (v *VfoxToml) SaveTo(dir string) error {
 }
 
 // SaveToPath saves the config to the specified full path
+// A path named .tool-versions is refused: that file is only read, never written as TOML.
 // If the config is empty:
 //   - If file doesn't exist: do nothing (don't create file)
 //   - If file exists: update it with empty [tools] section
 func (v *VfoxToml) SaveToPath(path string) error {
+	if isToolVersionsFile(path) {
+		return fmt.Errorf("refusing to write TOML to %s: .tool-versions is only read as a source", path)
+	}
+
 	// If config is empty
 	if v.IsEmpty() {
 		// Check if file exists

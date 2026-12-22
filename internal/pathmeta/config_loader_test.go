@@ -21,6 +21,7 @@ package pathmeta
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/version-fox/vfox/internal/shared/util"
@@ -330,4 +331,133 @@ func TestDetermineConfigPath(t *testing.T) {
 			t.Errorf("Expected %s, got %s", tomlPath, path)
 		}
 	})
+}
+
+// `.tool-versions` is only a source for the config. Reading it, or changing and
+// saving the config afterwards, must never write TOML into it (#992).
+func TestLoadConfigNeverSavesToToolVersions(t *testing.T) {
+	for name, content := range map[string]string{
+		"asdf fallback only": "python 3.12.0 3.11.0\n",
+		"comment only":       "# managed by asdf\n# python 3.12.0\n",
+		"empty":              "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			toolVersionsPath := filepath.Join(dir, ".tool-versions")
+			tomlPath := filepath.Join(dir, ".vfox.toml")
+			if err := os.WriteFile(toolVersionsPath, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			config, err := LoadConfig(dir)
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			if !config.IsEmpty() {
+				t.Fatalf("tools = %v, want none", config.GetAllTools())
+			}
+			if config.Path != tomlPath {
+				t.Errorf("Path = %q, want %q", config.Path, tomlPath)
+			}
+			if _, err := os.Stat(tomlPath); !os.IsNotExist(err) {
+				t.Errorf(".vfox.toml exists after LoadConfig (stat err = %v), want no file", err)
+			}
+			if got, err := os.ReadFile(toolVersionsPath); err != nil || string(got) != content {
+				t.Errorf(".tool-versions after LoadConfig = %q (%v), want %q", got, err, content)
+			}
+
+			config.SetTool("nodejs", "21.5.0")
+			if err := config.Save(); err != nil {
+				t.Fatalf("Save() error = %v", err)
+			}
+			if got, err := os.ReadFile(toolVersionsPath); err != nil || string(got) != content {
+				t.Errorf(".tool-versions after Save = %q (%v), want %q", got, err, content)
+			}
+			if got, err := os.ReadFile(tomlPath); err != nil {
+				t.Errorf("reading .vfox.toml after Save: %v", err)
+			} else if want := "[tools]\nnodejs = \"21.5.0\"\n"; string(got) != want {
+				t.Errorf(".vfox.toml = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A normal migration still writes .vfox.toml and leaves .tool-versions as it was.
+func TestLoadConfigMigratesAndKeepsToolVersions(t *testing.T) {
+	dir := t.TempDir()
+	toolVersionsPath := filepath.Join(dir, ".tool-versions")
+	tomlPath := filepath.Join(dir, ".vfox.toml")
+	content := "# pinned by asdf\nnodejs 21.5.0\npython 3.12.0 3.11.0\n"
+	if err := os.WriteFile(toolVersionsPath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	if version, ok := config.GetToolVersion("nodejs"); !ok || version != "21.5.0" {
+		t.Errorf("nodejs = %q (%t), want 21.5.0", version, ok)
+	}
+	if config.Path != tomlPath {
+		t.Errorf("Path = %q, want %q", config.Path, tomlPath)
+	}
+	if got, err := os.ReadFile(tomlPath); err != nil || string(got) != "[tools]\nnodejs = \"21.5.0\"\n" {
+		t.Errorf("migrated .vfox.toml = %q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(toolVersionsPath); err != nil || string(got) != content {
+		t.Errorf(".tool-versions after migration = %q (%v), want %q", got, err, content)
+	}
+
+	config.SetTool("nodejs", "22.0.0")
+	if err := config.Save(); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	if got, err := os.ReadFile(toolVersionsPath); err != nil || string(got) != content {
+		t.Errorf(".tool-versions after Save = %q (%v), want %q", got, err, content)
+	}
+}
+
+// When .vfox.toml cannot be created, reading .tool-versions still works, but
+// saving the changed config fails instead of writing TOML into .tool-versions.
+func TestLoadConfigReadOnlyDirLeavesToolVersionsAlone(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop the write here")
+	}
+	for name, content := range map[string]string{
+		"nothing to migrate": "python 3.12.0 3.11.0\n",
+		"migration fails":    "nodejs 21.5.0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			toolVersionsPath := filepath.Join(dir, ".tool-versions")
+			tomlPath := filepath.Join(dir, ".vfox.toml")
+			if err := os.WriteFile(toolVersionsPath, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+
+			config, err := LoadConfig(dir)
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			if config.Path != tomlPath {
+				t.Errorf("Path = %q, want %q", config.Path, tomlPath)
+			}
+
+			config.SetTool("nodejs", "22.0.0")
+			if err := config.Save(); err == nil {
+				t.Error("Save() succeeded in a read-only directory, want an error")
+			}
+			if got, err := os.ReadFile(toolVersionsPath); err != nil || string(got) != content {
+				t.Errorf(".tool-versions after failed Save = %q (%v), want %q", got, err, content)
+			}
+			if _, err := os.Stat(tomlPath); !os.IsNotExist(err) {
+				t.Errorf(".vfox.toml exists after failed Save (stat err = %v)", err)
+			}
+		})
+	}
 }
