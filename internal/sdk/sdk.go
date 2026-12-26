@@ -38,7 +38,6 @@ import (
 	"time"
 
 	"github.com/pterm/pterm"
-	"github.com/schollz/progressbar/v3"
 
 	"github.com/version-fox/vfox/internal/env"
 	"github.com/version-fox/vfox/internal/pathmeta"
@@ -90,6 +89,9 @@ type Sdk interface {
 	// HasVersionDirs reports whether the directory of the SDK holds a version, usable or not, or an
 	// interrupted installation of one.
 	HasVersionDirs() bool
+	// Dependents returns the other installed versions that are linked into the directory of version,
+	// so that they stop working when it is uninstalled.
+	Dependents(version Version) []Version
 
 	// Installation describes an installed version: who owns it and what vfox recorded about it.
 	Installation(version Version) (*Installation, error)
@@ -98,15 +100,20 @@ type Sdk interface {
 	ReportedPath(version Version, name string) (string, error)
 	// Link registers an existing SDK directory as a version, without copying or downloading anything.
 	Link(version Version, target string, opts LinkOptions) error
+	// CheckLinkTarget returns the error Link would return for target, without linking anything.
+	CheckLinkTarget(version Version, target string) error
 	// Adopt writes a receipt for a version that has none. It reports whether it wrote one.
 	Adopt(version Version) (bool, error)
 	// Diagnose checks installed versions and reports what looks wrong.
 	Diagnose(opts DiagnoseOptions) []Finding
 	// Detect lists SDKs on this machine that the plugin knows how to find and vfox did not install.
-	Detect() ([]DetectedRuntime, error)
+	// The second result explains, one line each, what the plugin reported and vfox cannot use.
+	Detect() ([]DetectedRuntime, []string, error)
 	ParseLegacyFile(path string) (Version, error) // Parse legacy version file to get the runtime version
 	Current() Version
 	Metadata() *Metadata // Get the metadata of the SDK
+	// Hooks returns the optional hooks the plugin implements, in the order of plugin.OptionalHooks.
+	Hooks() []string
 
 	// CreateSymlinksForScope creates symlinks for a specific version in the given scope
 	CreateSymlinksForScope(version Version, scope env.UseScope) error
@@ -120,6 +127,15 @@ type Sdk interface {
 	Close()
 }
 
+// Removable is the part of an Sdk that calls no plugin hook, so it is there for
+// a plugin that does not load too.
+type Removable interface {
+	Unuse(scopes ...env.UseScope) error
+	PrepareUnuse(scopes ...env.UseScope) (*PreparedUnuse, error)
+	Metadata() *Metadata
+	Close()
+}
+
 // impl represents a software development kit managed by the SDK manager.
 type impl struct {
 	// TODO: check this name what is it
@@ -127,6 +143,11 @@ type impl struct {
 	envContext  *env.RuntimeEnvContext // Environment context
 	plugin      *plugin.Wrapper        // Plugin wrapper
 	InstallPath string                 // Installation path of the SDK
+}
+
+// loaded reports whether the plugin loaded, see NewUnloadedSdk.
+func (b *impl) loaded() bool {
+	return b.plugin.Plugin != nil
 }
 
 func (b *impl) Metadata() *Metadata {
@@ -138,13 +159,25 @@ func (b *impl) Metadata() *Metadata {
 	}
 }
 
+// Hooks returns the optional hooks the plugin implements. The result is empty,
+// not nil, when it has none.
+func (b *impl) Hooks() []string {
+	hooks := []string{}
+	for _, name := range plugin.OptionalHooks {
+		if b.plugin.HasFunction(name) {
+			hooks = append(hooks, name)
+		}
+	}
+	return hooks
+}
+
 func (b *impl) invokeAvailable(args []string) ([]*AvailableRuntimePackage, error) {
 	ctx := &plugin.AvailableHookCtx{
 		Args: args,
 	}
 	available, err := b.plugin.Available(ctx)
 	if b.plugin.IsNoResultProvided(err) {
-		return nil, fmt.Errorf("no available version provided")
+		return nil, fmt.Errorf("plugin [Available] method error: no available version provided")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("plugin [Available] method error: %w", err)
@@ -179,13 +212,10 @@ func (b *impl) Available(args []string) ([]*AvailableRuntimePackage, error) {
 		return hookResult, nil
 	}
 	result, err := b.invokeAvailable(args)
-	if err != nil {
+	if err != nil || len(result) == 0 {
 		return result, err
 	}
 	fullKey := argsKey + availableEnvSuffix(availableEnvNames(b.plugin.Plugin))
-	if result == nil {
-		fileCache.Set(fullKey, nil, cache.ExpireTime(cacheDuration))
-	}
 	if value, err := cache.NewValue(result); err == nil {
 		logger.Debugf("Available hook cache set: %s\n", availableKeyForLog(fullKey))
 		fileCache.Set(fullKey, value, cache.ExpireTime(cacheDuration))
@@ -232,8 +262,8 @@ func isCurrentAvailableKey(key string) bool {
 // cachedAvailable returns the first stored result for argsKey whose
 // environment matches the current one. An entry is checked against the
 // variable names in its own key, so entries built from different sets of
-// variables live side by side and do not hide each other. An entry that
-// cannot be decoded is skipped.
+// variables live side by side and do not hide each other. Skip entries that
+// cannot be decoded or were written with an empty result by an older vfox.
 func cachedAvailable(fileCache *cache.FileCache, argsKey string) ([]*AvailableRuntimePackage, bool) {
 	keys := fileCache.Keys()
 	sort.Strings(keys)
@@ -247,7 +277,7 @@ func cachedAvailable(fileCache *cache.FileCache, argsKey string) ([]*AvailableRu
 			continue
 		}
 		var hookResult []*AvailableRuntimePackage
-		if err := value.Unmarshal(&hookResult); err != nil {
+		if err := value.Unmarshal(&hookResult); err != nil || len(hookResult) == 0 {
 			continue
 		}
 		return hookResult, true
@@ -508,6 +538,16 @@ func (b *impl) install(version, name Version, opts InstallOptions) (installed Ve
 			installErr = errors.Join(installErr, err)
 		}
 	}()
+	// A copy has a fixed destination. Otherwise the path depends on the
+	// version PreInstall will return, not the request it received.
+	installPathFor := func(resolved string) (string, error) {
+		if !named {
+			if err := checkResolvedVersion(resolved); err != nil {
+				return "", err
+			}
+		}
+		return b.mainRuntimePath(cmp.Or(name, Version(resolved))), nil
+	}
 	// Only a plain install is given the installed versions. A reinstall replaces the
 	// version as it was typed, and --as makes a second copy on purpose, so for both
 	// the plugin resolves the version as it would without the list.
@@ -521,8 +561,9 @@ func (b *impl) install(version, name Version, opts InstallOptions) (installed Ve
 			installedSdks, installing = b.preInstallList()
 		}
 		ctx := &plugin.PreInstallHookCtx{
-			Version:       string(version),
-			InstalledSdks: installedSdks,
+			Version:        string(version),
+			InstalledSdks:  installedSdks,
+			InstallPathFor: installPathFor,
 		}
 		logger.Debugf("Calling PreInstall hook for %s\n", label)
 		var err error
@@ -540,22 +581,13 @@ func (b *impl) install(version, name Version, opts InstallOptions) (installed Ve
 
 		mainSdk = installInfo.PreInstallPackageItem
 		mainSdk.Name = b.plugin.Name
-		if mainSdk.Version == "" {
-			// Without a version there is nothing to name the installation after: it
-			// would land in v- and be recorded with an empty version.
-			return "", fmt.Errorf("plugin [PreInstall] method error: no version number provided")
-		}
-
 		if err := checkPreInstallPaths(installInfo); err != nil {
 			return "", fmt.Errorf("plugin [PreInstall] method error: %w", err)
 		}
 
 		sdkVersion = Version(mainSdk.Version)
 		// The installation is kept under its name, or under the version it resolved to.
-		key = sdkVersion
-		if named {
-			key = name
-		}
+		key = cmp.Or(name, sdkVersion)
 		// A second check is required because the plug-in may change the version number,
 		// for example, latest is resolved to a specific version number.
 		label = b.Label(key)
@@ -729,7 +761,7 @@ func (b *impl) install(version, name Version, opts InstallOptions) (installed Ve
 	// marker behind and releases the OS lock; the next attempt can retry.
 	defer func() {
 		if !success {
-			if err := os.RemoveAll(newDirPath); err != nil {
+			if err := util.RemoveTree(newDirPath); err != nil {
 				installErr = errors.Join(installErr, fmt.Errorf("clean incomplete installation: %w", err))
 			} else if err := os.Remove(b.copyMarkerPath(key)); err != nil && !os.IsNotExist(err) {
 				installErr = errors.Join(installErr, fmt.Errorf("remove copy marker: %w", err))
@@ -752,39 +784,44 @@ func (b *impl) install(version, name Version, opts InstallOptions) (installed Ve
 	if err := releaseSDKLock(); err != nil {
 		return "", err
 	}
-	if err := os.RemoveAll(newDirPath); err != nil {
+	if err := util.RemoveTree(newDirPath); err != nil {
 		return "", fmt.Errorf("remove interrupted installation: %w", err)
 	}
-	installedPackage := make(map[string]*plugin.InstalledPackageItem)
 
 	// The main runtime is where mainRuntimePath looks for it, so it is named after the
 	// installation, which for a copy is not the version the plugin resolved to.
-	path, err := b.preInstallSdk(mainSdk, b.mainRuntimePath(key))
+	// Progress and download errors name the SDK as installed by the user,
+	// but the plugin and its receipt still identify it by PLUGIN.name.
+	mainDownload := *mainSdk
+	mainDownload.Name = strings.ToLower(b.Name)
+	path, err := b.preInstallSdk(&mainDownload, b.mainRuntimePath(key))
 
 	if err != nil {
 		return "", err
 	}
-	installedPackage[mainSdk.Name] = &plugin.InstalledPackageItem{
+	mainItem := &plugin.InstalledPackageItem{
 		Name:    mainSdk.Name,
 		Version: string(key),
 		Path:    path,
 		Note:    mainSdk.Note,
 	}
+	var additionItems []*plugin.InstalledPackageItem
 	if len(installInfo.Addition) > 0 {
 		pterm.Printf("There are %d additional files that need to be downloaded...\n", len(installInfo.Addition))
 		for _, oSdk := range installInfo.Addition {
-			path, err = b.preInstallSdk(oSdk, filepath.Join(newDirPath, additionDirName(oSdk)))
+			path, err = b.preInstallSdk(oSdk, filepath.Join(newDirPath, additionDirName(oSdk.Name, oSdk.Version)))
 			if err != nil {
 				return "", err
 			}
-			installedPackage[oSdk.Name] = &plugin.InstalledPackageItem{
-				Name:    oSdk.Name,
+			additionItems = append(additionItems, &plugin.InstalledPackageItem{
+				Name:    additionRuntimePrefix + oSdk.Name,
 				Version: oSdk.Version,
 				Path:    path,
 				Note:    oSdk.Note,
-			}
+			})
 		}
 	}
+	installedPackage := hookSdkInfo(mainItem, additionItems)
 	postCtx := &plugin.PostInstallHookCtx{
 		RootPath: newDirPath,
 		SdkInfo:  installedPackage,
@@ -1063,6 +1100,14 @@ func (b *impl) moveRemoteFile(info *plugin.PreInstallPackageItem, targetPath str
 		_ = os.Remove(filePath)
 		_ = os.Remove(filepath.Dir(filePath))
 	}()
+	// A server can answer 200 with an empty body. An SDK payload is never
+	// 0 bytes, and without this check the empty file is installed and the
+	// install is reported as a success (#1051).
+	if downloaded, err := os.Stat(filePath); err != nil {
+		return fmt.Errorf("failed to stat downloaded %s file, err:%w", label, err)
+	} else if downloaded.Size() == 0 {
+		return fmt.Errorf("downloaded file is empty: %s", util.RedactSourceURL(info.Path))
+	}
 	checksum := info.Checksum()
 	pterm.Printf("Verifying checksum %s...\n", checksum.Value)
 	verify := checksum.Verify(filePath)
@@ -1070,7 +1115,7 @@ func (b *impl) moveRemoteFile(info *plugin.PreInstallPackageItem, targetPath str
 		fmt.Printf("Checksum error, file: %s\n", filePath)
 		return errors.New("checksum error")
 	}
-	decompressor := util.NewDecompressor(filePath)
+	decompressor := util.NewDecompressor(filePath, util.KeepModTimes)
 	if decompressor == nil {
 		// If it is not a compressed file, move file to the corresponding sdk directory,
 		// and the rest be handled by the PostInstall function.
@@ -1097,10 +1142,17 @@ func CheckPathElement(what, value string) error {
 	return nil
 }
 
+func checkResolvedVersion(version string) error {
+	if version == "" {
+		return errors.New("no version number provided")
+	}
+	return CheckPathElement("version", version)
+}
+
 // checkPreInstallPaths checks the version PreInstall resolved to and the names and
 // versions of its additions, which name directories of the installation.
 func checkPreInstallPaths(info *plugin.PreInstallHookResult) error {
-	if err := CheckPathElement("version", info.Version); err != nil {
+	if err := checkResolvedVersion(info.Version); err != nil {
 		return err
 	}
 	for _, add := range info.Addition {
@@ -1120,15 +1172,15 @@ func checkPreInstallPaths(info *plugin.PreInstallHookResult) error {
 // additionDirName names the directory of an additional runtime inside its version
 // directory: add-{name}-{version}, or add-{name} when it has no version. The main
 // runtime is named by mainRuntimePath.
-func additionDirName(info *plugin.PreInstallPackageItem) string {
-	if info.Version == "" {
-		return additionRuntimePrefix + info.Name
+func additionDirName(name, version string) string {
+	if version == "" {
+		return additionRuntimePrefix + name
 	}
-	return additionRuntimePrefix + info.Name + "-" + info.Version
+	return additionRuntimePrefix + name + "-" + version
 }
 
 func (b *impl) preInstallSdk(info *plugin.PreInstallPackageItem, sdkDestPath string) (string, error) {
-	pterm.Printf("Preinstalling %s...\n", info.Name+"@"+info.Version)
+	pterm.Printf("Preinstalling %s...\n", info.Label())
 
 	path := sdkDestPath
 	if !util.FileExists(path) {
@@ -1233,7 +1285,7 @@ func (b *impl) Uninstall(version Version, fallbacks ...Version) (err error) {
 
 	// Versions linked into the directory of this one break when it goes. The global
 	// version must not.
-	dependents := b.dependents(version)
+	dependents := b.Dependents(version)
 	if globalEntry != nil {
 		if global := Version(globalEntry.Version); slices.Contains(dependents, global) {
 			return fmt.Errorf("the global version %s is linked into the directory of %s, so nothing was removed: switch or unset the global version first (vfox unuse -g %s)", b.Label(global), label, strings.ToLower(b.Name))
@@ -1291,15 +1343,9 @@ func (b *impl) Uninstall(version Version, fallbacks ...Version) (err error) {
 	if installed && !linked && b.plugin.HasFunction("PreUninstall") {
 		logger.Debugf("Calling PreUninstall hook for %s\n", label)
 		// Give the plugin a chance before actually uninstalling targeted version.
-		main := convertRuntime2InstalledPackageItem(sdkPackage.Runtime)
-		sdkInfo := map[string]*plugin.InstalledPackageItem{}
-		for _, addition := range sdkPackage.Additions {
-			sdkInfo[addition.Name] = convertRuntime2InstalledPackageItem(addition)
-		}
-		sdkInfo[main.Name] = main
 		preUninstallCtx := &plugin.PreUninstallHookCtx{
-			Main:    main,
-			SdkInfo: sdkInfo,
+			Main:    convertRuntime2InstalledPackageItem(sdkPackage.Runtime),
+			SdkInfo: sdkInfoOf(sdkPackage),
 		}
 		err = b.plugin.PreUninstall(preUninstallCtx)
 		if err != nil {
@@ -1605,7 +1651,7 @@ func deletePackage(path string) error {
 			return fmt.Errorf("remove link %s: %w", link, err)
 		}
 	}
-	return os.RemoveAll(path)
+	return util.RemoveTree(path)
 }
 
 // switchGlobal makes the first of candidates that can be used the global version,
@@ -1637,9 +1683,9 @@ func (b *impl) switchGlobal(removed Version, candidates []Version) (Version, err
 	return "", noSwitchError(errs)
 }
 
-// dependents returns the other installed versions that break when the directory of
+// Dependents returns the other installed versions that break when the directory of
 // version is moved.
-func (b *impl) dependents(version Version) []Version {
+func (b *impl) Dependents(version Version) []Version {
 	var dependents []Version
 	for _, v := range b.InstalledList() {
 		if v != version && b.dependsOn(v, version) {
@@ -1718,17 +1764,9 @@ func noSwitchError(errs []error) error {
 
 // EnvKeys Only return the really installed path of this SDK
 func (b *impl) EnvKeys(runtimePackage *RuntimePackage) (*env.Envs, error) {
-	sdkInfos := make(map[string]*plugin.InstalledPackageItem)
-	mainSdk := convertRuntime2InstalledPackageItem(runtimePackage.Runtime)
-	sdkInfos[mainSdk.Name] = mainSdk
-
-	for _, addition := range runtimePackage.Additions {
-		sdkInfos[addition.Name] = convertRuntime2InstalledPackageItem(addition)
-	}
-
 	envKeysCtx := &plugin.EnvKeysHookCtx{
-		Main:    mainSdk,
-		SdkInfo: sdkInfos,
+		Main:    convertRuntime2InstalledPackageItem(runtimePackage.Runtime),
+		SdkInfo: sdkInfoOf(runtimePackage),
 		Path:    runtimePackage.Path,
 	}
 	envKeysHookResultItems, err := b.plugin.EnvKeys(envKeysCtx)
@@ -1937,7 +1975,7 @@ func (b *impl) useSystem(scope env.UseScope) error {
 	if err != nil {
 		return err
 	}
-	vfoxToml.SetTool(b.Name, string(SystemVersion))
+	b.setToolVersion(vfoxToml, SystemVersion, false)
 	// Save the config before touching the links, as unuse does.
 	if err := vfoxToml.Save(); err != nil {
 		return fmt.Errorf("failed to save tool versions, err:%w", err)
@@ -2076,15 +2114,9 @@ func (b *impl) apply(version Version, scope env.UseScope, unlink bool) (inRegist
 	// Determine link flag based on scope and unlink parameter
 	if scope == env.Project && unlink {
 		logger.Debugf("Setting unlink flag for project scope\n")
-		attr := pathmeta.Attr{
-			UnLinkAttrFlag: BoolYes,
-		}
-		// Update version record
-		vfoxToml.SetToolWithAttr(b.Name, string(version), attr)
-	} else {
-		// Update version record
-		vfoxToml.SetTool(b.Name, string(version))
 	}
+	// Update version record, keeping the attributes the entry already has.
+	b.setToolVersion(vfoxToml, version, scope == env.Project && unlink)
 	if err := vfoxToml.Save(); err != nil {
 		logger.Debugf("Failed to save tool versions: %v\n", err)
 		return false, errors.Join(fmt.Errorf("failed to save tool versions, err:%w", err), b.revertLinks(links, scope))
@@ -2114,6 +2146,29 @@ func (b *impl) apply(version Version, scope env.UseScope, unlink bool) (inRegist
 		}
 	}
 	return inRegistry, nil
+}
+
+// setToolVersion records version for the SDK in vfoxToml, keeping the attributes
+// the entry already has. The unlink flag is vfox's own: it is set when unlink is
+// true and removed otherwise, while every other attribute belongs to the user. A
+// plain version entry stays plain unless unlink needs a table.
+func (b *impl) setToolVersion(vfoxToml *pathmeta.VfoxToml, version Version, unlink bool) {
+	attr := make(pathmeta.Attr)
+	if config, ok := vfoxToml.GetToolConfig(b.Name); ok {
+		for key, value := range config.Attr {
+			if key != UnLinkAttrFlag {
+				attr[key] = value
+			}
+		}
+	}
+	if unlink {
+		attr[UnLinkAttrFlag] = BoolYes
+	}
+	if len(attr) == 0 {
+		vfoxToml.SetTool(b.Name, string(version))
+		return
+	}
+	vfoxToml.SetToolWithAttr(b.Name, string(version), attr)
 }
 
 // revertLinks undoes what apply did to the links of scope, which were links before.
@@ -2373,7 +2428,7 @@ func (b *impl) ParseLegacyFile(path string) (Version, error) {
 		// The path is handed to the plugin, which opens it. A link to a FIFO or to a
 		// device such as /dev/ptmx would make that read hang, or never end for /dev/zero.
 		if info, err := os.Stat(legacyFilePath); err == nil && !info.Mode().IsRegular() {
-			return "", fmt.Errorf("legacy version file %s is not a regular file", legacyFilePath)
+			return "", &LegacyFileError{Filename: filename, Path: legacyFilePath, Err: ErrNotRegularFile}
 		}
 		logger.Debugf("Parsing legacy file %s \n", legacyFilePath)
 		ctx := &plugin.ParseLegacyFileHookCtx{
@@ -2394,7 +2449,7 @@ func (b *impl) ParseLegacyFile(path string) (Version, error) {
 		result, err := b.plugin.ParseLegacyFile(ctx)
 		if err != nil {
 			logger.Debugf("Parsing legacy file failed:%s , error:%v\n", legacyFilePath, err)
-			return "", err
+			return "", &LegacyFileError{Filename: filename, Path: legacyFilePath, Err: err}
 		}
 		if result.Version != "" {
 			return Version(result.Version), nil
@@ -2404,7 +2459,9 @@ func (b *impl) ParseLegacyFile(path string) (Version, error) {
 }
 
 func (b *impl) Close() {
-	b.plugin.Close()
+	if b.loaded() {
+		b.plugin.Close()
+	}
 }
 
 // createSymlinksForScope creates symlinks in the appropriate SDK directory for the scope
@@ -2768,11 +2825,21 @@ func (b *impl) GetRuntimePackage(version Version) (*RuntimePackage, error) {
 	if err != nil {
 		return nil, err
 	}
+	recorded := recordedAdditions(versionPath)
 	for _, d := range dir {
 		// DirEntry.IsDir() is false for a symlink or junction, which is how a
 		// linked runtime is stored, so ask the file system about the target.
 		if fi, err := os.Stat(filepath.Join(versionPath, d.Name())); err == nil && fi.IsDir() {
-			if strings.HasSuffix(d.Name(), string(version)) {
+			// An additional runtime is not always named after the installation:
+			// it has a version of its own, or none.
+			if addition, ok := recorded[d.Name()]; ok {
+				name := additionRuntimePrefix + addition.Name
+				items[name] = &Runtime{
+					Name:    name,
+					Version: Version(addition.Version),
+					Path:    filepath.Join(versionPath, d.Name()),
+				}
+			} else if strings.HasSuffix(d.Name(), string(version)) {
 				name := strings.TrimSuffix(d.Name(), "-"+string(version))
 				if name == "" {
 					continue
@@ -2807,6 +2874,25 @@ func (b *impl) GetRuntimePackage(version Version) (*RuntimePackage, error) {
 		return nil, ErrRuntimeNotFound
 	}
 	return p2, nil
+}
+
+// recordedAdditions returns the additional runtimes that the receipt of an
+// installation lists, by the name of their directory (see additionDirName). A
+// version without a readable receipt has none.
+func recordedAdditions(packagePath string) map[string]ReceiptSource {
+	additions := make(map[string]ReceiptSource)
+	receipt, err := readReceipt(packagePath)
+	if err != nil {
+		logger.Debugf("Ignoring unreadable receipt of %s: %v\n", packagePath, err)
+	}
+	if receipt == nil || len(receipt.Sources) == 0 {
+		return additions
+	}
+	// The first source is the main runtime (see recordInstall).
+	for _, source := range receipt.Sources[1:] {
+		additions[additionDirName(source.Name, source.Version)] = source
+	}
+	return additions
 }
 
 func (b *impl) CheckRuntimeExist(version Version) bool {
@@ -2915,6 +3001,7 @@ func (b *impl) Download(u *url.URL, headers map[string]string) (string, error) {
 	if req.Header.Get("User-Agent") == "" && b.plugin != nil && b.plugin.Metadata != nil {
 		req.Header.Set("User-Agent", util.UserAgent(b.envContext.RuntimeVersion, b.plugin.Name, b.plugin.Version))
 	}
+	util.KeepContentEncoding(req)
 	client, err := b.envContext.HttpClient()
 	if err != nil {
 		return "", err
@@ -2982,24 +3069,7 @@ func (b *impl) Download(u *url.URL, headers map[string]string) (string, error) {
 		}
 	}()
 
-	bar := progressbar.NewOptions64(
-		resp.ContentLength,
-		progressbar.OptionSetWriter(os.Stderr),
-		progressbar.OptionEnableColorCodes(true),
-		progressbar.OptionShowBytes(true),
-		progressbar.OptionFullWidth(),
-		progressbar.OptionOnCompletion(func() {
-			fmt.Fprintf(os.Stderr, "\n")
-		}),
-		progressbar.OptionSetDescription("Downloading..."),
-		progressbar.OptionSetTheme(progressbar.Theme{
-			Saucer:        "[green]=[reset]",
-			SaucerHead:    "[green]>[reset]",
-			SaucerPadding: " ",
-			BarStart:      "[",
-			BarEnd:        "]",
-		}),
-	)
+	bar := util.NewDownloadBar(os.Stderr, resp.ContentLength, "Downloading...")
 	// The bar only draws on the terminal.
 	defer func() { _ = bar.Close() }()
 	_, err = io.Copy(io.MultiWriter(f, bar), resp.Body)
@@ -3041,6 +3111,8 @@ type pendingUnuseScope struct {
 	// alias (see staleLinks).
 	staleLinks       []string
 	staleRegistryEnv *env.Envs
+	// registryUnknown is set if only the plugin could tell the registry entries.
+	registryUnknown bool
 }
 
 // PreparedUnuse separates clearing config, restoring prior config on rollback, and removing symlinks/registry state.
@@ -3066,6 +3138,23 @@ func (b *impl) PrepareUnuse(scopes ...env.UseScope) (*PreparedUnuse, error) {
 			entry.prevEntries = vfoxtoml.Tools.Entries(b.Name)
 			if Version(toolCfg.Version) == SystemVersion {
 				// The system version has no links and no registry entries.
+				pending = append(pending, entry)
+				continue
+			}
+			if !b.loaded() {
+				// PLUGIN.name, which names the runtime directory and the links,
+				// is unknown, and so are the registry entries. The links are
+				// those that lead into the directory of the SDK.
+				links, err := b.linksOfScope(scope)
+				if err != nil {
+					logger.Debugf("Failed to read the %s links: %v\n", scope, err)
+				}
+				for name, target := range links {
+					if isInside(b.InstallPath, target) {
+						entry.staleLinks = append(entry.staleLinks, filepath.Join(b.envContext.GetLinkDirPathByScope(scope), name))
+					}
+				}
+				entry.registryUnknown = registryEnabled && scope == env.Global
 				pending = append(pending, entry)
 				continue
 			}
@@ -3129,6 +3218,9 @@ func (b *impl) PrepareUnuse(scopes ...env.UseScope) (*PreparedUnuse, error) {
 				if err := removeAll(entry.staleLinks); err != nil {
 					logger.Debugf("Failed to remove old symlinks: %v\n", err)
 				}
+				if entry.registryUnknown {
+					pterm.Warning.Printf("The plugin of %s does not load, so the variables and PATH entries it set in the registry were left there. Remove them by hand in the user environment variables.\n", b.Name)
+				}
 				if entry.staleRegistryEnv != nil {
 					if err := env.RemoveEnvsFromRegistry(entry.staleRegistryEnv); err != nil {
 						logger.Debugf("Failed to remove old registry envs: %v\n", err)
@@ -3165,6 +3257,30 @@ func NewSdk(runtimeEnvContext *env.RuntimeEnvContext, pluginPath string) (Sdk, e
 		return nil, fmt.Errorf("failed to create plugin: %w", err)
 	}
 
+	return &impl{
+		Name:        sdkName,
+		InstallPath: sdkInstallPath(runtimeEnvContext, sdkName),
+		envContext:  runtimeEnvContext,
+		plugin:      plugin,
+	}, nil
+}
+
+// NewUnloadedSdk creates the SDK of a plugin that does not load. All that is
+// known of the plugin is the name of its directory.
+func NewUnloadedSdk(runtimeEnvContext *env.RuntimeEnvContext, pluginPath string) Removable {
+	sdkName := strings.ToLower(filepath.Base(pluginPath))
+	return &impl{
+		Name:        sdkName,
+		InstallPath: sdkInstallPath(runtimeEnvContext, sdkName),
+		envContext:  runtimeEnvContext,
+		plugin: &plugin.Wrapper{
+			Metadata:      &plugin.Metadata{Name: sdkName},
+			InstalledPath: pluginPath,
+		},
+	}
+}
+
+func sdkInstallPath(runtimeEnvContext *env.RuntimeEnvContext, sdkName string) string {
 	// SDK install path fixed to shared root (single location)
 	installPath := filepath.Join(
 		runtimeEnvContext.PathMeta.Shared.Installs,
@@ -3178,13 +3294,7 @@ func NewSdk(runtimeEnvContext *env.RuntimeEnvContext, pluginPath string) (Sdk, e
 			installPath = newVar
 		}
 	}
-
-	return &impl{
-		Name:        sdkName,
-		InstallPath: installPath,
-		envContext:  runtimeEnvContext,
-		plugin:      plugin,
-	}, nil
+	return installPath
 }
 
 // ensureVfoxInGitignore adds .vfox/ to .gitignore if needed

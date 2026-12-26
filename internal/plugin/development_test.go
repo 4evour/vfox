@@ -136,6 +136,35 @@ assert(requests == 4)
 	}
 }
 
+func TestDevelopmentPreInstallPaths(t *testing.T) {
+	dir := t.TempDir()
+	writePluginFile(t, dir, "main.lua", minimalPlugin+`
+function PLUGIN:PreInstall(ctx)
+  if ctx.version == "old" then
+    assert(ctx.installPathFor == nil)
+  else
+    assert(ctx.installPathFor("1.2.3") == "my sdks/example")
+    local path, err = ctx.installPathFor("unknown")
+    assert(path == nil and type(err) == "string")
+  end
+  return {version=ctx.version}
+end
+`)
+	file := writePluginFile(t, dir, "tests/path_test.lua", `
+local plugin = require("vfox.test").load()
+plugin:PreInstall({version="old"})
+plugin:PreInstall({version="1", installPaths={["1.2.3"]="my sdks/example"}})
+`)
+	if err := TestDevelopmentFile(context.Background(), dir, file, developmentOptions()); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{`{"version":"old"}`, `{"version":"1","installPaths":{"1.2.3":"my sdks/example"}}`} {
+		if _, err := RunDevelopmentHook(context.Background(), dir, "PreInstall", []byte(input), developmentOptions()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDevelopmentLayouts(t *testing.T) {
 	for _, layout := range []string{"main", "metadata"} {
 		t.Run(layout, func(t *testing.T) {
@@ -176,6 +205,51 @@ function PLUGIN:Available(ctx) return {{version=util.value}} end`
 				}
 			}
 		})
+	}
+}
+
+// RUNTIME gives plugins the GitHub bases that github.baseUrl selects, and the
+// defaults where no user configuration is read, so that
+// `RUNTIME.githubApiBaseUrl or "https://api.github.com"` never keeps an empty string.
+func TestRuntimeGitHubBaseURLs(t *testing.T) {
+	dir := t.TempDir()
+	writePluginFile(t, dir, "main.lua", `PLUGIN = {name = "example", version = "0.0.1"}
+function PLUGIN:Available(ctx) return {{version = RUNTIME.githubBaseUrl, note = RUNTIME.githubApiBaseUrl}} end
+function PLUGIN:PreInstall(ctx) return {version = ctx.version, url = "example.zip"} end
+function PLUGIN:EnvKeys(ctx) return {} end
+`)
+	tests := []struct {
+		name, baseURL, web, api string
+	}{
+		{"unset", "", "https://github.com", "https://api.github.com"},
+		{"path proxy", "https://gh-proxy.org/https://github.com/", "https://gh-proxy.org/https://github.com", "https://gh-proxy.org/https://api.github.com"},
+		{"host only", "https://kkgithub.com", "https://kkgithub.com", "https://kkgithub.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			userConfig := *config.DefaultConfig
+			userConfig.GitHub = &config.GitHub{BaseURL: tt.baseURL}
+			p, err := CreatePlugin(dir, &env.RuntimeEnvContext{UserConfig: &userConfig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			versions, err := p.Available(&AvailableHookCtx{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := versions[0]; got.Version != tt.web || got.Note != tt.api {
+				t.Errorf("RUNTIME.githubBaseUrl, githubApiBaseUrl = %q, %q, want %q, %q", got.Version, got.Note, tt.web, tt.api)
+			}
+		})
+	}
+
+	result, err := RunDevelopmentHook(context.Background(), dir, "Available", nil, developmentOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.([]*AvailableHookResultItem)[0]; got.Version != "https://github.com" || got.Note != "https://api.github.com" {
+		t.Errorf("vfox plugin run: RUNTIME.githubBaseUrl, githubApiBaseUrl = %q, %q, want the defaults", got.Version, got.Note)
 	}
 }
 
